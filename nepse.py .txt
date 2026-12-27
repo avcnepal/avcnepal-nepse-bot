@@ -1,0 +1,257 @@
+# AVCNEPAL NEPSE PRO BOT v2 - Live data
+import os, re, threading, requests
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
+from telegram.ext import Application, CommandHandler, CallbackQueryHandler, MessageHandler, filters, ContextTypes
+from telegram.request import HTTPXRequest
+
+TOKEN = os.getenv("BOT_TOKEN", "")
+BRAND = "📈 AVCNEPAL NEPSE PRO"
+WA = "WhatsApp: @avcnepal"
+API = "https://nepseman-api-production.up.railway.app/api/v1"
+SAMIR = "https://samirwagle.github.io/Nepse-All-Scraper/docs/api"
+DISCLAIMER = ("━━━━━━━━━━━━━━\n⚠️ महत्वपूर्ण सूचना\n━━━━━━━━━━━━━━\n"
+ "यो Bot मा देखाइएको विश्लेषण लगानी सल्लाह होइन, केवल उपलब्ध तथ्याङ्कका आधारमा गरिएको अनुमान मात्र हो।\n\n"
+ "सेयर बजारमा जोखिम हुन्छ। यस अनुमानका आधारमा लगानी गर्दा हुने नाफा वा नोक्सानको सम्पूर्ण जवाफदेही लगानीकर्ता आफैँको हुनेछ। "
+ "यसबाट हुने कुनै पनि नोक्सानप्रति AVCNEPAL जवाफदेही हुने छैन।\n\nलगानी गर्नुअघि आफैँ अध्ययन गर्नुहोस् र आवश्यक परे विज्ञसँग सल्लाह लिनुहोस्।")
+SHORT = "⚠️ यो लगानी सल्लाह होइन, केवल अनुमान हो। नाफा/नोक्सानको जवाफदेही तपाईं आफैँको हुनेछ, AVCNEPAL जवाफदेही हुने छैन।"
+S = requests.Session(); S.headers.update({"User-Agent":"Mozilla/5.0"})
+CACHE = {}
+
+def get(url, timeout=25):
+    try:
+        r = S.get(url, timeout=timeout)
+        if r.ok: return r.json()
+    except Exception: pass
+    return None
+
+def rows(data):
+    if isinstance(data, list): return data
+    if isinstance(data, dict):
+        for k in ("data","results","prices","items","content"):
+            if isinstance(data.get(k), list): return data[k]
+    return []
+
+def pick(d, *keys):
+    if not isinstance(d, dict): return None
+    low = {str(k).lower(): v for k, v in d.items()}
+    for k in keys:
+        if low.get(k.lower()) not in (None, ""): return low[k.lower()]
+    return None
+
+def num(x):
+    try: return float(str(x).replace(",","").replace("%","").strip())
+    except Exception: return None
+
+def fmt(x, dec=2):
+    n = num(x)
+    return f"{n:,.{dec}f}" if n is not None else "-"
+
+def today():
+    return rows(get(f"{API}/prices/today"))
+
+def sym_of(d): return str(pick(d,"symbol","securitySymbol","stockSymbol","ticker") or "").upper()
+def ltp_of(d): return num(pick(d,"ltp","lastTradedPrice","closePrice","close","price","lastPrice"))
+def pct_of(d): return num(pick(d,"percentChange","percentageChange","changePercent","perChange","pctChange"))
+
+def line(d):
+    p = pct_of(d); arrow = "🟢" if (p or 0) > 0 else ("🔴" if (p or 0) < 0 else "⚪")
+    return f"{arrow} {sym_of(d)}  रु.{fmt(ltp_of(d))}  ({p:+.2f}%)" if p is not None else f"{arrow} {sym_of(d)}  रु.{fmt(ltp_of(d))}"
+
+def menu():
+    kb = [[InlineKeyboardButton("📊 आजको बजार",callback_data="today"),InlineKeyboardButton("🚀 Top Gainer",callback_data="gainer")],
+          [InlineKeyboardButton("📉 Top Loser",callback_data="loser"),InlineKeyboardButton("💰 Top Turnover",callback_data="turnover")],
+          [InlineKeyboardButton("🏦 Sector",callback_data="sector"),InlineKeyboardButton("🎯 किन्ने सूची",callback_data="buy")],
+          [InlineKeyboardButton("🔍 सेयर खोज्ने",callback_data="search"),InlineKeyboardButton("📰 IPO",callback_data="ipo")],
+          [InlineKeyboardButton("⭐ मेरो Portfolio",callback_data="portfolio"),InlineKeyboardButton("🔔 Alert",callback_data="alert")]]
+    return InlineKeyboardMarkup(kb)
+
+def head(t): return f"━━━━━━━━━━━━━━\n{BRAND}\n{t}\n━━━━━━━━━━━━━━\n"
+def foot(): return f"\n\n{SHORT}\n{BRAND} | {WA}"
+
+async def send(msg, text):
+    await msg.reply_text(text[:4000], reply_markup=menu())
+
+async def start(u: Update, c: ContextTypes.DEFAULT_TYPE):
+    await send(u.message, head("🇳🇵 NEPSE Fundamental + Technical Analysis") +
+        "\nसेयरको Symbol लेख्नुहोस्, जस्तै: NABIL\n\n" + DISCLAIMER + f"\n\n{WA}")
+
+def history(symbol):
+    data = rows(get(f"{API}/securities/{symbol}/history"))
+    closes, highs, lows = [], [], []
+    for d in data:
+        cl = num(pick(d,"close","closePrice","ltp")); 
+        if cl: closes.append(cl); highs.append(num(pick(d,"high","highPrice")) or cl); lows.append(num(pick(d,"low","lowPrice")) or cl)
+    if len(closes) < 30:
+        j = get(f"{SAMIR}/prices/{symbol}.json")
+        for d in rows(j):
+            cl = num(pick(d,"ltp","close","closePrice"))
+            if cl: closes.append(cl); highs.append(num(pick(d,"high")) or cl); lows.append(num(pick(d,"low")) or cl)
+    return closes[-250:], highs[-250:], lows[-250:]
+
+def ema(vals, n):
+    k = 2/(n+1); e = vals[0]
+    for v in vals[1:]: e = v*k + e*(1-k)
+    return e
+
+def technical(closes, highs, lows):
+    if len(closes) < 30: return 50, "⚪ डाटा अपुग", {}
+    gains, losses = [], []
+    for i in range(-14, 0):
+        d = closes[i] - closes[i-1]; gains.append(max(d,0)); losses.append(max(-d,0))
+    ag, al = sum(gains)/14, sum(losses)/14
+    rsi = 100 if al == 0 else 100 - 100/(1 + ag/al)
+    ma20 = sum(closes[-20:])/20; ma50 = sum(closes[-50:])/50 if len(closes) >= 50 else ma20
+    macd_bull = ema(closes,12) > ema(closes,26)
+    score = 50 + (15 if ma20 > ma50 else -15) + (15 if macd_bull else -15)
+    score += 10 if 45 < rsi < 65 else (-15 if rsi > 75 else (10 if rsi < 30 else 0))
+    sig = "🟢 किन्ने क्षेत्र" if score >= 70 else ("🔴 बेच्ने/सावधान" if score <= 35 else "🟡 पर्खिने")
+    return score, sig, {"rsi":round(rsi,1),"macd":"Bullish 📈" if macd_bull else "Bearish 📉",
+        "trend":"Uptrend 📈" if ma20 > ma50 else "Downtrend 📉","ma20":ma20,"ma50":ma50,
+        "support":min(lows[-20:]),"resistance":max(highs[-20:]),
+        "high52":max(highs),"low52":min(lows)}
+
+def fundamental(symbol):
+    if symbol in CACHE: return CACHE[symbol]
+    f = {"eps":None,"roe":None,"pe":None,"book":None,"div":[]}
+    try:
+        html = S.get(f"https://merolagani.com/CompanyDetail.aspx?symbol={symbol}", timeout=20).text
+        text = re.sub(r"<[^>]+>", " ", html); text = re.sub(r"\s+", " ", text)
+        for key, pats in [("eps",[r"EPS[^0-9\-]{0,30}(-?[\d,]+\.?\d*)"]),
+                          ("pe",[r"P/E Ratio[^0-9\-]{0,30}(-?[\d,]+\.?\d*)", r"PE Ratio[^0-9\-]{0,30}(-?[\d,]+\.?\d*)"]),
+                          ("book",[r"Book Value[^0-9\-]{0,30}(-?[\d,]+\.?\d*)"])]:
+            for p in pats:
+                m = re.search(p, text, re.I)
+                if m: f[key] = num(m.group(1)); break
+    except Exception: pass
+    if f["eps"] and f["book"]: f["roe"] = round(f["eps"]/f["book"]*100, 2)
+    j = get(f"{SAMIR}/dividends/{symbol}.json")
+    for d in rows(j)[-6:]:
+        f["div"].append(f"• {pick(d,'fiscal_year','fiscalYear','year')}: Bonus {pick(d,'bonus_share','bonus') or 0} + Cash {pick(d,'cash_dividend','cash') or 0} = {pick(d,'total_dividend','total') or '-'}")
+    CACHE[symbol] = f
+    return f
+
+async def analyze(msg, symbol):
+    symbol = symbol.upper().strip().replace(" ","")
+    if not re.fullmatch(r"[A-Z0-9/]{2,12}", symbol):
+        await send(msg, head("🔍 सेयर खोज्ने") + "\nSymbol मात्र लेख्नुहोस्, जस्तै: NABIL, API, HIDCL" + foot()); return
+    await msg.reply_text(f"⏳ {symbol} को Live डाटा र विश्लेषण गर्दैछु...")
+    prices = today(); row = next((d for d in prices if sym_of(d) == symbol), None)
+    closes, highs, lows = history(symbol)
+    price = ltp_of(row) if row else (closes[-1] if closes else None)
+    if price is None:
+        await send(msg, head("❌ भेटिएन") + f"\n{symbol} भेटिएन। Symbol सही लेख्नुहोस्, जस्तै NABIL" + foot()); return
+    f = fundamental(symbol); ts, sig, t = technical(closes, highs, lows)
+    fs, reasons = 50, []
+    if f["eps"] is not None: fs += 15 if f["eps"] > 20 else (5 if f["eps"] > 10 else -10); reasons.append(f"EPS {f['eps']}")
+    if f["roe"] is not None: fs += 15 if f["roe"] > 15 else (5 if f["roe"] > 10 else -10); reasons.append(f"ROE {f['roe']}%")
+    pe = f["pe"] or (round(price/f["eps"],2) if f["eps"] and f["eps"] > 0 else None)
+    if pe: fs += 10 if pe < 20 else (-15 if pe > 40 else 0); reasons.append(f"P/E {pe}")
+    fs = max(0, min(100, fs)); total = round(ts*0.5 + fs*0.5)
+    verdict = "🟢🟢 बलियो किन्ने" if total >= 75 else "🟢 किन्न सकिने" if total >= 60 else "🟡 Hold / पर्खिने" if total >= 45 else "🔴 बेच्ने / नकिन्ने"
+    pct = pct_of(row) if row else None
+    txt = head(f"📈 {symbol}") + f"\n💵 LTP: रु.{fmt(price)}" + (f"  ({pct:+.2f}%)" if pct is not None else "")
+    if row:
+        txt += f"\nOpen: {fmt(pick(row,'open','openPrice'))} | High: {fmt(pick(row,'high','highPrice'))} | Low: {fmt(pick(row,'low','lowPrice'))}"
+        txt += f"\nVolume: {fmt(pick(row,'volume','totalTradedQuantity','quantity'),0)} | Turnover: रु.{fmt(pick(row,'turnover','totalTradedValue'),0)}"
+    txt += f"\n\n🏆 अन्तिम अनुमान: {verdict} ({total}/100)"
+    txt += f"\n\n🏢 FUNDAMENTAL ({fs}/100)\nEPS: {f['eps'] if f['eps'] is not None else 'उपलब्ध भएन'} | ROE: {str(f['roe'])+'%' if f['roe'] is not None else 'उपलब्ध भएन'}"
+    txt += f"\nP/E: {pe if pe else 'उपलब्ध भएन'} | Book Value: {f['book'] if f['book'] is not None else 'उपलब्ध भएन'}"
+    if reasons: txt += "\n" + " • ".join(reasons)
+    txt += "\n\n💸 DIVIDEND इतिहास\n" + ("\n".join(f["div"]) if f["div"] else "उपलब्ध भएन")
+    txt += f"\n\n📊 TECHNICAL ({ts}/100)\nSignal: {sig}"
+    if t:
+        txt += f"\nRSI: {t['rsi']} | MACD: {t['macd']}\nTrend: {t['trend']}\nMA20: {fmt(t['ma20'])} | MA50: {fmt(t['ma50'])}"
+        txt += f"\nSupport: रु.{fmt(t['support'])} | Resistance: रु.{fmt(t['resistance'])}"
+        txt += f"\n52W High: रु.{fmt(t['high52'])} | 52W Low: रु.{fmt(t['low52'])}"
+    await send(msg, txt + foot())
+
+async def buttons(u: Update, c: ContextTypes.DEFAULT_TYPE):
+    q = u.callback_query; await q.answer(); data = q.data; msg = q.message
+    if data == "search":
+        await send(msg, head("🔍 सेयर खोज्ने") + "\nSymbol लेखेर पठाउनुहोस्, जस्तै:\nNABIL\nAPI\nHIDCL" + foot()); return
+    if data == "portfolio":
+        await send(msg, head("⭐ मेरो Portfolio") + "\nयसरी लेख्नुहोस्:\n/add NABIL 100 500\n(Symbol, कित्ता, किनेको मूल्य)" + foot()); return
+    if data == "alert":
+        await send(msg, head("🔔 Alert") + "\nयसरी लेख्नुहोस्:\n/alert NABIL 600\nमूल्य त्यहाँ पुगेपछि जानकारी दिने व्यवस्था छ।" + foot()); return
+    if data == "ipo":
+        await send(msg, head("📰 IPO") + "\nIPO को जानकारीका लागि Symbol लेख्नुहोस् वा SEBON / CDSC को सूचना हेर्नुहोस्।\nIPO भर्न MeroShare बाट मात्र गर्नुहोस्।" + foot()); return
+    await msg.reply_text("⏳ Live डाटा ल्याउँदैछु...")
+    if data == "sector":
+        j = get(f"{API}/indices/subindices"); rs = rows(j)
+        if rs:
+            txt = head("🏦 Sector Index") + "\n" + "\n".join(
+                f"• {pick(d,'indexName','name','sector')}: {fmt(pick(d,'currentValue','value','index'))} ({fmt(pick(d,'percentChange','changePercent'))}%)" for d in rs[:20])
+        else:
+            txt = head("🏦 Sector") + "\nअहिले Sector डाटा आएन, बजार खुलेको बेला फेरि थिच्नुहोस्।"
+        await send(msg, txt + foot()); return
+    prices = today()
+    if not prices:
+        await send(msg, head("⚠️ डाटा आएन") + "\nअहिले Live डाटा आएन। बजार समय (आइतबार–बिहीबार ११–३) मा फेरि थिच्नुहोस्।" + foot()); return
+    if data == "today":
+        st = get(f"{API}/market/status"); idx = get(f"{API}/indices/nepse")
+        up = sum(1 for d in prices if (pct_of(d) or 0) > 0); dn = sum(1 for d in prices if (pct_of(d) or 0) < 0)
+        txt = head("📊 आजको बजार")
+        if isinstance(idx, dict): txt += f"\nNEPSE Index: {fmt(pick(idx,'currentValue','value','index'))} ({fmt(pick(idx,'percentChange','changePercent'))}%)"
+        if isinstance(st, dict): txt += f"\nबजार: {pick(st,'isOpen','status') or '-'}"
+        txt += f"\n🟢 बढेका: {up} | 🔴 घटेका: {dn} | जम्मा: {len(prices)}"
+        txt += "\n\n🚀 Top Gainer\n" + "\n".join(line(d) for d in sorted(prices, key=lambda d: pct_of(d) or -999, reverse=True)[:5])
+        txt += "\n\n📉 Top Loser\n" + "\n".join(line(d) for d in sorted(prices, key=lambda d: pct_of(d) or 999)[:5])
+    elif data == "gainer":
+        txt = head("🚀 Top Gainer") + "\n" + "\n".join(line(d) for d in sorted(prices, key=lambda d: pct_of(d) or -999, reverse=True)[:15])
+    elif data == "loser":
+        txt = head("📉 Top Loser") + "\n" + "\n".join(line(d) for d in sorted(prices, key=lambda d: pct_of(d) or 999)[:15])
+    elif data == "turnover":
+        txt = head("💰 Top Turnover") + "\n" + "\n".join(
+            f"• {sym_of(d)}  रु.{fmt(ltp_of(d))}  Turnover रु.{fmt(pick(d,'turnover','totalTradedValue'),0)}"
+            for d in sorted(prices, key=lambda d: num(pick(d,'turnover','totalTradedValue')) or 0, reverse=True)[:15])
+    elif data == "buy":
+        cand = [d for d in prices if 0 < (pct_of(d) or 0) < 5]
+        cand = sorted(cand, key=lambda d: num(pick(d,'turnover','totalTradedValue')) or 0, reverse=True)[:10]
+        txt = head("🎯 किन्ने सूची (अनुमान)") + "\nआज बढ्दै गरेका र Turnover धेरै भएका:\n" + "\n".join(line(d) for d in cand)
+        txt += "\n\nकुनै Symbol लेख्नुहोस्, पूरा Fundamental + Technical विश्लेषण आउँछ।"
+    else:
+        txt = head("📊 बजार")
+    await send(msg, txt + foot())
+
+async def add_cmd(u: Update, c: ContextTypes.DEFAULT_TYPE):
+    try:
+        sym, qty, buy = c.args[0].upper(), float(c.args[1]), float(c.args[2])
+        row = next((d for d in today() if sym_of(d) == sym), None); price = ltp_of(row) if row else None
+        if price is None: raise ValueError
+        pl = (price-buy)*qty; pct = (price-buy)/buy*100
+        await send(u.message, head(f"⭐ {sym} Portfolio") +
+            f"\nकित्ता: {qty:g} | किनेको: रु.{fmt(buy)}\nअहिले: रु.{fmt(price)}\n{'🟢 नाफा' if pl>=0 else '🔴 नोक्सान'}: रु.{fmt(pl)} ({pct:+.2f}%)" + foot())
+    except Exception:
+        await send(u.message, head("⭐ Portfolio") + "\nयसरी लेख्नुहोस्:\n/add NABIL 100 500" + foot())
+
+async def alert_cmd(u: Update, c: ContextTypes.DEFAULT_TYPE):
+    try:
+        sym, target = c.args[0].upper(), float(c.args[1])
+        c.user_data.setdefault("alerts", []).append((sym, target))
+        await send(u.message, head("🔔 Alert राखियो") + f"\n{sym} रु.{fmt(target)} पुगेपछि जानकारी दिन्छु।" + foot())
+    except Exception:
+        await send(u.message, head("🔔 Alert") + "\nयसरी लेख्नुहोस्:\n/alert NABIL 600" + foot())
+
+async def text_msg(u: Update, c: ContextTypes.DEFAULT_TYPE):
+    await analyze(u.message, u.message.text)
+
+def health():
+    class H(BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200); self.end_headers(); self.wfile.write(b"AVCNEPAL NEPSE OK")
+        def log_message(self, *a): pass
+    threading.Thread(target=lambda: HTTPServer(("0.0.0.0", int(os.getenv("PORT","10000"))), H).serve_forever(), daemon=True).start()
+
+if __name__ == "__main__":
+    health()
+    req = HTTPXRequest(connect_timeout=30, read_timeout=60, write_timeout=60, pool_timeout=30)
+    app = Application.builder().token(TOKEN).request(req).get_updates_request(req).build()
+    app.add_handler(CommandHandler("start", start))
+    app.add_handler(CommandHandler("add", add_cmd))
+    app.add_handler(CommandHandler("alert", alert_cmd))
+    for cmd in ["today","top","sector","buy","ipo","portfolio","help"]:
+        app.add_handler(CommandHandler(cmd, start))
+    app.add_handler(CallbackQueryHandler(buttons))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, text_msg))
+    app.run_polling(drop_pending_updates=True)
